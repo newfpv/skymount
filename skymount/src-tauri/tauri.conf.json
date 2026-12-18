@@ -1,0 +1,68 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SkyMount",
+  "version": "0.2.15",
+  "identifier": "app.skymount.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "SkyMount",
+        "width": 760,
+        "height": 640,
+        "minWidth": 620,
+        "minHeight": 420,
+        "visible": false,
+        "center": true,
+        "decorations": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../../LICENSE": "licenses/SkyMount.txt",
+      "../licenses/rclone.txt": "licenses/rclone.txt",
+      "../licenses/WinFsp.txt": "licenses/WinFsp.txt",
+      "../licenses/Tauri.txt": "licenses/Tauri.txt",
+      "bin/rclone.exe": "bin/rclone.exe",
+      "bin/explorer-watch.ps1": "bin/explorer-watch.ps1",
+      "bin/winfsp.msi": "bin/winfsp.msi"
+    },
+    "shortDescription": "Облачные хранилища как диски Windows",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./windows/hooks.nsh",
+        "languages": [
+          "Russian",
+          "English"
+        ],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

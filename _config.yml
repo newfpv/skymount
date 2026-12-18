@@ -1,0 +1,6 @@
+# Keep the existing GitHub Pages site separate from the desktop sources.
+exclude:
+  - skymount/
+  - docs/
+  - LICENSE
+  - README.md

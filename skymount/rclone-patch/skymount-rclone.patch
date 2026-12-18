@@ -1,0 +1,671 @@
+diff --git a/cmd/cmount/fs.go b/cmd/cmount/fs.go
+index d7b16ed..591276c 100644
+--- a/cmd/cmount/fs.go
++++ b/cmd/cmount/fs.go
+@@ -473,7 +473,13 @@ func (fsys *FS) Utimens(path string, tmsp []fuse.Timespec) (errc int) {
+ 		return 0
+ 	}
+ 	fs.Debugf(path, "Utimens: SetModTime: %v", t)
+-	return translateError(node.SetModTime(t))
++	err := node.SetModTime(t)
++	if err == nil {
++		if f, ok := node.(*vfs.File); ok {
++			f.DrainIfRequested()
++		}
++	}
++	return translateError(err)
+ }
+ 
+ // Mknod creates a file node.
+diff --git a/fs/chunkedreader/parallel.go b/fs/chunkedreader/parallel.go
+index a76d891..be09005 100644
+--- a/fs/chunkedreader/parallel.go
++++ b/fs/chunkedreader/parallel.go
+@@ -6,6 +6,8 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"sync"
++	"sync/atomic"
++	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/asyncreader"
+@@ -27,8 +29,16 @@ type parallel struct {
+ 	nstreams  int        // number of streams to use
+ 	streams   []*stream  // the opened streams in offset order - the current one is first
+ 	closed    bool       // has Close been called?
++	balanced  time.Time  // when _balance last looked for idle streams
+ }
+ 
++// minSplit is the smallest piece split off a lagging stream, and
++// minKeep the least the lagging stream keeps.
++const (
++	minSplit = 2 * multipart.BufferSize
++	minKeep  = multipart.BufferSize
++)
++
+ // stream holds the info about a single download
+ type stream struct {
+ 	cr        *parallel       // parent reader
+@@ -36,11 +46,98 @@ type stream struct {
+ 	cancel    func()          // cancel the stream
+ 	rc        io.ReadCloser   // reader that it is reading from, may be nil
+ 	offset    int64           // where the stream is reading from
+-	size      int64           // and the size it is reading
++	size      int64           // the size originally requested
+ 	readBytes int64           // bytes read from the stream
+ 	rw        *pool.RW        // buffer for read
+ 	err       chan error      // error returned from the read
+ 	name      string          // name of this stream for debugging
++	done      atomic.Bool     // the download has finished
++
++	mu      sync.Mutex // protects following fields
++	end     int64      // offset the stream stops downloading at - lowered when split
++	pos     int64      // offset of the next byte to download
++	pending int64      // size of the read from rc in progress
++	started time.Time  // when the data started arriving
++	stopped time.Time  // when the download finished
++}
++
++// rate returns the download speed in bytes/s, or 0 if not yet known.
++func (s *stream) rate() float64 {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	got := s.pos - s.offset
++	if s.started.IsZero() || got < minKeep {
++		return 0
++	}
++	t := s.stopped
++	if t.IsZero() {
++		t = time.Now()
++	}
++	el := t.Sub(s.started).Seconds()
++	if el <= 0 {
++		return 0
++	}
++	return float64(got) / el
++}
++
++// length is the number of bytes this stream delivers.
++func (s *stream) length() int64 {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.end - s.offset
++}
++
++// remaining is the number of bytes still to download.
++func (s *stream) remaining() int64 {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.end - s.pos - s.pending
++}
++
++// split stops s after keeping the fraction keep of the bytes it has
++// still to download and returns the range it gave up, for another
++// stream to fetch.
++//
++// Downloads over several network paths (multi-WAN) run at very
++// different speeds: without splitting, a stream on a slow path holds
++// up the reader while the streams that have finished sit idle.
++func (s *stream) split(keep float64) (start, end int64, ok bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	from := s.pos + s.pending
++	left := s.end - from
++	kept := max(int64(float64(left)*keep), minKeep)
++	if left-kept < minSplit {
++		return 0, 0, false
++	}
++	start, end = from+kept, s.end
++	s.end = start
++	return start, end, true
++}
++
++// limitedReader reads from the stream's source up to its (moving) end.
++type limitedReader struct{ s *stream }
++
++// Read reads up to the current end of the stream.
++func (l limitedReader) Read(p []byte) (n int, err error) {
++	s := l.s
++	s.mu.Lock()
++	allowed := s.end - s.pos
++	if allowed <= 0 {
++		s.mu.Unlock()
++		return 0, io.EOF
++	}
++	if int64(len(p)) > allowed {
++		p = p[:allowed]
++	}
++	s.pending = int64(len(p))
++	s.mu.Unlock()
++	n, err = s.rc.Read(p)
++	s.mu.Lock()
++	s.pos += int64(n)
++	s.pending = 0
++	s.mu.Unlock()
++	return n, err
+ }
+ 
+ // Start a stream reading (offset, offset+size)
+@@ -57,6 +154,8 @@ func (cr *parallel) newStream(ctx context.Context, offset, size int64) (s *strea
+ 		size:   size,
+ 		rw:     rw,
+ 		err:    make(chan error, 1),
++		end:    offset + size,
++		pos:    offset,
+ 	}
+ 	s.name = fmt.Sprintf("stream(%d,%d,%p)", s.offset, s.size, s)
+ 
+@@ -75,20 +174,28 @@ func (s *stream) readFrom(ctx context.Context) {
+ 		&fs.HashesOption{Hashes: hash.Set(hash.None)},
+ 		&fs.RangeOption{Start: s.offset, End: s.offset + s.size - 1})
+ 	if err != nil {
++		s.done.Store(true)
+ 		s.err <- fmt.Errorf("parallel chunked reader: failed to open stream at %d size %d: %w", s.offset, s.size, err)
+ 		return
+ 	}
+ 	s.rc = rc
++	s.mu.Lock()
++	s.started = time.Now()
++	s.mu.Unlock()
+ 
+ 	fs.Debugf(s.cr.o, "%s: readfrom started", s.name)
+-	_, err = s.rw.ReadFrom(s.rc)
++	_, err = s.rw.ReadFrom(limitedReader{s})
+ 	fs.Debugf(s.cr.o, "%s: readfrom finished (%d bytes): %v", s.name, s.rw.Size(), err)
++	s.mu.Lock()
++	s.stopped = time.Now()
++	s.mu.Unlock()
++	s.done.Store(true)
+ 	s.err <- err
+ }
+ 
+ // eof is true when we've read all the data we are expecting
+ func (s *stream) eof() bool {
+-	return s.readBytes >= s.size
++	return s.readBytes >= s.length()
+ }
+ 
+ // read reads up to len(p) bytes into p. It returns the number of
+@@ -118,6 +225,7 @@ func (s *stream) read(p []byte) (n int, err error) {
+ 		}
+ 		// Wait for a write to happen to read more
+ 		s.rw.WaitWrite(s.ctx)
++		s.cr._balance()
+ 	}
+ 	return n, nil
+ }
+@@ -147,7 +255,7 @@ func (s *stream) close() (err error) {
+ 		return asyncreader.ErrorStreamAbandoned
+ 	}
+ 	if err != nil && err != io.EOF {
+-		return fmt.Errorf("parallel chunked reader: failed to read stream at %d size %d: %w", s.offset, s.size, err)
++		return fmt.Errorf("parallel chunked reader: failed to read stream at %d size %d: %w", s.offset, s.length(), err)
+ 	}
+ 	return nil
+ }
+@@ -189,8 +297,9 @@ func (cr *parallel) _open() (err error) {
+ 		return nil
+ 	}
+ 
+-	// Make sure cr.nstreams are running
+-	for i := len(cr.streams); i < cr.nstreams; i++ {
++	// Keep cr.nstreams downloading, reading at most cr.nstreams
++	// chunks ahead of the reader.
++	for cr._active() < cr.nstreams && cr.endStream-cr.offset < int64(cr.nstreams)*cr.chunkSize {
+ 		// clip to length of file
+ 		chunkSize := cr.chunkSize
+ 		newEndStream := cr.endStream + chunkSize
+@@ -214,6 +323,77 @@ func (cr *parallel) _open() (err error) {
+ 	return nil
+ }
+ 
++// _active counts the streams still downloading.
++//
++// Call with lock held
++func (cr *parallel) _active() (n int) {
++	for _, s := range cr.streams {
++		if !s.done.Load() {
++			n++
++		}
++	}
++	return n
++}
++
++// _balance gives idle download capacity to the streams that will
++// finish last, by splitting them so that the parts finish together.
++//
++// Call with lock held
++func (cr *parallel) _balance() {
++	if time.Since(cr.balanced) < 100*time.Millisecond {
++		return
++	}
++	cr.balanced = time.Now()
++	if cr._open() != nil {
++		return
++	}
++	for active := cr._active(); active < cr.nstreams; active++ {
++		// The fastest stream seen is what a new stream can expect.
++		fast := 0.0
++		for _, s := range cr.streams {
++			fast = max(fast, s.rate())
++		}
++		// Split the stream expected to finish last.
++		worst, worstTime, worstRate := -1, 0.0, 0.0
++		for i, s := range cr.streams {
++			left := s.remaining()
++			if s.done.Load() || left < minKeep+minSplit {
++				continue
++			}
++			r := s.rate()
++			if r == 0 {
++				r = fast
++			}
++			if r == 0 {
++				continue
++			}
++			if t := float64(left) / r; t > worstTime {
++				worst, worstTime, worstRate = i, t, s.rate()
++			}
++		}
++		if worst < 0 {
++			return
++		}
++		// Keep the share that finishes at the same time as the part
++		// handed to a new stream running at the fastest speed.
++		keep := 0.5
++		if worstRate > 0 && fast > worstRate {
++			keep = worstRate / (worstRate + fast)
++		}
++		s := cr.streams[worst]
++		start, end, ok := s.split(keep)
++		if !ok {
++			return
++		}
++		ns, err := cr.newStream(cr.ctx, start, end-start)
++		if err != nil {
++			return
++		}
++		fs.Debugf(cr.o, "%s: split off %s", s.name, ns.name)
++		cr.streams = append(cr.streams[:worst+1], append([]*stream{ns}, cr.streams[worst+1:]...)...)
++	}
++}
++
+ // Finished reading the current stream so pop it off and destroy it
+ //
+ // Call with lock held
+@@ -332,7 +512,7 @@ func (cr *parallel) Seek(offset int64, whence int) (int64, error) {
+ 	// Ditch out of range streams
+ 	for len(cr.streams) > 0 {
+ 		stream := cr.streams[0]
+-		if newOffset >= stream.offset+stream.size {
++		if newOffset >= stream.offset+stream.length() {
+ 			_ = cr._popStream()
+ 		} else {
+ 			break
+diff --git a/fs/chunkedreader/parallel_split_test.go b/fs/chunkedreader/parallel_split_test.go
+new file mode 100644
+index 0000000..756753f
+--- /dev/null
++++ b/fs/chunkedreader/parallel_split_test.go
+@@ -0,0 +1,83 @@
++package chunkedreader
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fstest/mockobject"
++	"github.com/rclone/rclone/lib/multipart"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// throttled reads at most rate bytes per second.
++type throttled struct {
++	in    io.ReadCloser
++	rate  float64
++	start time.Time
++	n     int64
++}
++
++func (t *throttled) Read(p []byte) (int, error) {
++	if len(p) > 64*1024 {
++		p = p[:64*1024]
++	}
++	n, err := t.in.Read(p)
++	t.n += int64(n)
++	if wait := time.Duration(float64(t.n)/t.rate*float64(time.Second)) - time.Since(t.start); wait > 0 {
++		time.Sleep(wait)
++	}
++	return n, err
++}
++
++func (t *throttled) Close() error { return t.in.Close() }
++
++// multiPathObject serves every slowEvery-th opened range slowly, like a
++// connection that landed on the slow line of a multi-WAN router.
++type multiPathObject struct {
++	*mockobject.ContentMockObject
++	opened    atomic.Int64
++	slowEvery int64
++}
++
++func (o *multiPathObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
++	in, err := o.ContentMockObject.Open(ctx, options...)
++	if err != nil {
++		return nil, err
++	}
++	rate := 400e6
++	if o.opened.Add(1)%o.slowEvery == 1 {
++		rate = 4e6
++	}
++	return &throttled{in: in, rate: rate, start: time.Now()}, nil
++}
++
++// A stream on a slow path must not hold up the whole download while
++// the other streams sit idle.
++func TestParallelSlowStream(t *testing.T) {
++	ctx := context.Background()
++	const streams = 8
++	const chunkSize = 16 * multipart.BufferSize
++	const size = 16 * chunkSize
++	content := makeContent(t, size)
++	o := &multiPathObject{
++		ContentMockObject: mockobject.New("test.bin").WithContent(content, mockobject.SeekModeNone),
++		slowEvery:         4,
++	}
++
++	cr := New(ctx, o, chunkSize, 0, streams)
++	start := time.Now()
++	got, err := io.ReadAll(cr)
++	elapsed := time.Since(start)
++	require.NoError(t, err)
++	require.NoError(t, cr.Close())
++	assert.True(t, bytes.Equal(content, got), "content differs")
++	t.Logf("read %d MiB in %v (%.0f MiB/s), %d requests", size>>20, elapsed, float64(size>>20)/elapsed.Seconds(), o.opened.Load())
++	// A single slow chunk alone takes 4s at 4 MB/s.
++	assert.Less(t, elapsed, 3*time.Second)
++}
+diff --git a/vfs/file.go b/vfs/file.go
+index 11d63d8..2aae17e 100644
+--- a/vfs/file.go
++++ b/vfs/file.go
+@@ -980,3 +980,26 @@ func (f *File) Truncate(size int64) (err error) {
+ 	}
+ 	return nil
+ }
++
++// DrainIfRequested uploads this file now and waits until the whole
++// upload queue is empty, if it is the last file of a copy (see
++// vfs/copyhint). Called after the
++// modification time is set, which a copying program does as the last
++// step before closing, so the copy only finishes once everything is
++// in the cloud.
++func (f *File) DrainIfRequested() {
++	vfs := f.d.vfs
++	if vfs.cache == nil || vfs.Opt.WriteBacklog <= 0 {
++		return
++	}
++	item := vfs.cache.Item(f.CachePath())
++	if item == nil || !item.IsDirty() || !vfs.isLastOfCopy(f.Name(), f.Size()) {
++		return
++	}
++	fs.Infof(f.Path(), "vfs cache: last file of a copy - uploading now and waiting for the upload queue")
++	if err := item.StoreNow(f.setObject); err != nil {
++		fs.Errorf(f.Path(), "vfs cache: upload of last file failed, it will be retried after close: %v", err)
++		return
++	}
++	vfs.cache.WaitIdle(vfs.waitAborted)
++}
+diff --git a/vfs/rc.go b/vfs/rc.go
+index e45b0b3..fa1fb77 100644
+--- a/vfs/rc.go
++++ b/vfs/rc.go
+@@ -578,3 +578,47 @@ func rcQueueSetExpiry(ctx context.Context, in rc.Params) (out rc.Params, err err
+ 	err = vfs.cache.QueueSetExpiry(writeback.Handle(id), refTime, time.Duration(float64(time.Second)*expiry))
+ 	return nil, err
+ }
++
++func init() {
++	rc.Add(rc.Call{
++		Path:  "vfs/copyhint",
++		Title: "Tell the VFS which file a copying program is on and how many remain.",
++		Help: strings.ReplaceAll(`
++Fed from the progress window of a copying program (e.g. Windows
++Explorer). When the last file of the copy is written, setting its
++modification time uploads it straight away and waits until the whole
++upload queue is empty, so the copy only finishes once everything is
++uploaded.
++
++This takes the following parameters
++
++- |fs| - select the VFS in use (optional)
++- |name| - leaf name of the file being copied
++- |remaining| - number of files remaining including the current one
++  (-1 = no copy, -2 = the copy is being cancelled: release held writers)
++- |bytes| - bytes remaining in the copy (optional)
++
++`, "|", "`") + getVFSHelp,
++		Fn: rcCopyHint,
++	})
++}
++
++func rcCopyHint(ctx context.Context, in rc.Params) (out rc.Params, err error) {
++	vfs, err := getVFS(in)
++	if err != nil {
++		return nil, err
++	}
++	rem, err := in.GetInt64("remaining")
++	if err != nil {
++		return nil, err
++	}
++	name, _ := in.GetString("name")
++	bytes, err := in.GetInt64("bytes")
++	if err != nil {
++		bytes = -1
++	}
++	vfs.hintMu.Lock()
++	vfs.hintName, vfs.hintRem, vfs.hintBytes, vfs.hintAt = name, int(rem), bytes, time.Now()
++	vfs.hintMu.Unlock()
++	return rc.Params{}, nil
++}
+diff --git a/vfs/read_write.go b/vfs/read_write.go
+index 56b9c46..5ecab76 100644
+--- a/vfs/read_write.go
++++ b/vfs/read_write.go
+@@ -5,6 +5,7 @@ import (
+ 	"io"
+ 	"os"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/log"
+@@ -349,6 +350,12 @@ func (fh *RWFileHandle) _writeAt(b []byte, off int64, release bool) (n int, err
+ 		// Do the writing with fh.mu unlocked
+ 		fh.mu.Unlock()
+ 	}
++	// While the upload queue is full, pace the writer (e.g. Explorer
++	// copying) in short steps so it runs at the real upload speed, keeps
++	// its progress window live and can still be cancelled.
++	if limit := fh.d.vfs.Opt.WriteBacklog; limit > 0 && fh.d.vfs.cache != nil {
++		fh.d.vfs.cache.PaceWrite(limit, 250*time.Millisecond, fh.d.vfs.waitAborted)
++	}
+ 	n, err = fh.item.WriteAt(b, off)
+ 	if release {
+ 		fh.mu.Lock()
+diff --git a/vfs/vfs.go b/vfs/vfs.go
+index 6c0cb7d..f629111 100644
+--- a/vfs/vfs.go
++++ b/vfs/vfs.go
+@@ -191,6 +191,58 @@ type VFS struct {
+ 	pollMu      sync.Mutex
+ 	pollChan    chan time.Duration
+ 	inUse       atomic.Int32 // count of number of opens
++	hintMu      sync.Mutex
++	hintName    string    // file the copying program is working on (from its progress window)
++	hintRem     int       // files remaining in that copy, including the current one
++	hintBytes   int64     // bytes remaining in that copy (-1 = unknown)
++	hintAt      time.Time // when the hint was last updated
++}
++
++// copyHint returns the latest progress hint set via vfs/copyhint.
++func (vfs *VFS) copyHint() (name string, rem int, fresh bool) {
++	name, rem, _, fresh = vfs.copyHintBytes()
++	return name, rem, fresh
++}
++
++func (vfs *VFS) copyHintBytes() (name string, rem int, bytes int64, fresh bool) {
++	vfs.hintMu.Lock()
++	defer vfs.hintMu.Unlock()
++	return vfs.hintName, vfs.hintRem, vfs.hintBytes, !vfs.hintAt.IsZero() && time.Since(vfs.hintAt) < 3*time.Second
++}
++
++// waitAborted reports whether the copying program is being cancelled
++// (vfs/copyhint with remaining=-2), so writers must not be held.
++func (vfs *VFS) waitAborted() bool {
++	_, rem, fresh := vfs.copyHint()
++	return fresh && rem == -2
++}
++
++// isLastOfCopy decides whether the file with this leaf name is the last
++// file of a copy in progress, using the hints from its progress window.
++// Near the end of a copy it gives the window a moment to catch up.
++func (vfs *VFS) isLastOfCopy(leaf string, size int64) bool {
++	name, rem, bytes, fresh := vfs.copyHintBytes()
++	if !fresh || rem < 1 || rem > 2 {
++		return false
++	}
++	deadline := time.Now().Add(700 * time.Millisecond)
++	for !strings.EqualFold(name, leaf) && time.Now().Before(deadline) {
++		time.Sleep(50 * time.Millisecond)
++		name, rem, bytes, fresh = vfs.copyHintBytes()
++		if !fresh || rem < 1 {
++			return false
++		}
++	}
++	if !strings.EqualFold(name, leaf) {
++		// The window still shows the previous file: it and this one remain.
++		return rem <= 2
++	}
++	if rem <= 1 {
++		return true
++	}
++	// The window updates the file count late; if what is left to copy
++	// fits in this file, nothing follows it.
++	return bytes >= 0 && bytes <= size+size/50+1<<20
+ }
+ 
+ // Keep track of active VFS keyed on fs.ConfigString(f)
+diff --git a/vfs/vfscache/cache.go b/vfs/vfscache/cache.go
+index ca79f22..6794d7d 100644
+--- a/vfs/vfscache/cache.go
++++ b/vfs/vfscache/cache.go
+@@ -173,6 +173,32 @@ func (c *Cache) Stats() (out rc.Params) {
+ 	return out
+ }
+ 
++// WaitBacklog blocks while at least limit files are uploading or queued
++// for upload. Used to make writers (e.g. Explorer copies) run at the
++// real upload speed while still uploading several files in parallel.
++func (c *Cache) WaitBacklog(limit int, abort func() bool) {
++	for c.writeback.Backlog() >= limit && !abort() {
++		time.Sleep(100 * time.Millisecond)
++	}
++}
++
++// PaceWrite delays a write by up to maxWait while at least limit files
++// are uploading or queued, so a writer is slowed to the upload speed
++// without being blocked for long at a time.
++func (c *Cache) PaceWrite(limit int, maxWait time.Duration, abort func() bool) {
++	deadline := time.Now().Add(maxWait)
++	for c.writeback.Backlog() >= limit && time.Now().Before(deadline) && !abort() {
++		time.Sleep(25 * time.Millisecond)
++	}
++}
++
++// WaitIdle blocks until nothing is uploading or queued for upload.
++func (c *Cache) WaitIdle(abort func() bool) {
++	for c.writeback.Backlog() > 0 && !abort() {
++		time.Sleep(100 * time.Millisecond)
++	}
++}
++
+ // Queue returns info about the Cache
+ func (c *Cache) Queue() (out rc.Params) {
+ 	out = make(rc.Params)
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index 66b0756..c6795bb 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -695,6 +695,14 @@ func (item *Item) store(ctx context.Context, storeFn StoreFn) (err error) {
+ 	return item._store(ctx, storeFn)
+ }
+ 
++// StoreNow uploads the cache file to the remote straight away while it
++// is still open (used for the last file of a copy).
++func (item *Item) StoreNow(storeFn StoreFn) error {
++	item.preAccess()
++	defer item.postAccess()
++	return item.store(context.Background(), storeFn)
++}
++
+ // Close the cache file
+ func (item *Item) Close(storeFn StoreFn) (err error) {
+ 	// defer log.Trace(item.o, "Item.Close")("err=%v", &err)
+diff --git a/vfs/vfscache/writeback/writeback.go b/vfs/vfscache/writeback/writeback.go
+index 5a1d6b4..e43edea 100644
+--- a/vfs/vfscache/writeback/writeback.go
++++ b/vfs/vfscache/writeback/writeback.go
+@@ -472,6 +472,21 @@ func (wb *WriteBack) Stats() (uploadsInProgress, uploadsQueued int) {
+ 	return wb.uploads, len(wb.items)
+ }
+ 
++// Backlog returns the number of items uploading or waiting for their
++// first upload attempt (items backing off after errors are not counted
++// so that a failing upload cannot block writers forever).
++func (wb *WriteBack) Backlog() int {
++	wb.mu.Lock()
++	defer wb.mu.Unlock()
++	n := 0
++	for _, wbItem := range wb.lookup {
++		if wbItem.uploading || wbItem.tries == 0 {
++			n++
++		}
++	}
++	return n
++}
++
+ // QueueInfo is information about an item queued for upload, returned
+ // by Queue
+ type QueueInfo struct {
+diff --git a/vfs/vfscommon/options.go b/vfs/vfscommon/options.go
+index 927fff6..637bdcb 100644
+--- a/vfs/vfscommon/options.go
++++ b/vfs/vfscommon/options.go
+@@ -130,6 +130,11 @@ var OptionsInfo = fs.Options{{
+ 	Default: fs.Duration(5 * time.Second),
+ 	Help:    "Time to writeback files after last use when using cache",
+ 	Groups:  "VFS",
++}, {
++	Name:    "vfs_write_backlog",
++	Default: 0,
++	Help:    "Block file close while this many files are queued or uploading (0 = off)",
++	Groups:  "VFS",
+ }, {
+ 	Name:    "vfs_read_ahead",
+ 	Default: 0 * fs.Mebi,
+@@ -210,6 +215,7 @@ type Options struct {
+ 	WriteWait          fs.Duration   `config:"vfs_write_wait"`       // time to wait for in-sequence write
+ 	ReadWait           fs.Duration   `config:"vfs_read_wait"`        // time to wait for in-sequence read
+ 	WriteBack          fs.Duration   `config:"vfs_write_back"`       // time to wait before writing back dirty files
++	WriteBacklog       int           `config:"vfs_write_backlog"`    // block close while this many files are pending upload
+ 	ReadAhead          fs.SizeSuffix `config:"vfs_read_ahead"`       // bytes to read ahead in cache mode "full"
+ 	UsedIsSize         bool          `config:"vfs_used_is_size"`     // if true, use the `rclone size` algorithm for Used size
+ 	FastFingerprint    bool          `config:"vfs_fast_fingerprint"` // if set use fast fingerprints

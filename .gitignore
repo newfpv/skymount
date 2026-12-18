@@ -1,0 +1,30 @@
+# Local toolchains and disposable build directories
+/build/
+/.work/
+node_modules/
+target/
+dist/
+*.exe
+*.msi
+*.pdb
+*.log
+*.bak
+
+# Local connections, authentication and backups
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.pfx
+*.p12
+*.ppk
+rclone.conf*
+drives.json
+runtime.json
+SkyMount-backup*.json
+client_secret*.json
+credentials.json
+token.json
+SkyMount Cache/

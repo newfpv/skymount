@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/src/progress.css" />
+    <title>Отправка в облако</title>
+    <script type="module" src="/src/progress.ts" defer></script>
+  </head>
+  <body>
+    <div class="card" id="card">
+      <div class="top">
+        <span class="title" id="title">Отправка в облако</span>
+        <button class="x" id="close" title="Скрыть до следующей отправки" aria-label="Скрыть">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1l8 8M9 1l-8 8" stroke="currentColor" stroke-width="1.4" /></svg>
+        </button>
+      </div>
+      <div class="line" id="files">&nbsp;</div>
+      <div class="bar"><i id="fill"></i></div>
+      <div class="line">
+        <span id="bytes">&nbsp;</span>
+        <span class="speed" id="speed"></span>
+      </div>
+      <div class="line dim" id="eta">&nbsp;</div>
+    </div>
+  </body>
+</html>

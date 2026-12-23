@@ -51,6 +51,7 @@ try {
     "-ldflags", "-s -w -X github.com/rclone/rclone/fs.Version=" + tag + "-skymount", "-o", exe, ".");
   if (process.argv.includes("--test")) {
     go("test", "-mod=readonly", "-p", "1", "-count=1", "./fs/chunkedreader", "./vfs", "./vfs/vfscache", "./vfs/vfscache/writeback");
+    go("test", "-mod=readonly", "-tags", "cmount", "-count=1", "-run", "TestWinNames", "./cmd/cmount");
   }
   execFileSync(exe, ["version"], { stdio: "inherit" });
   mkdirSync(bin, { recursive: true });

@@ -1,8 +1,70 @@
 diff --git a/cmd/cmount/fs.go b/cmd/cmount/fs.go
-index d7b16ed..591276c 100644
+index d7b16ed..ef59dcc 100644
 --- a/cmd/cmount/fs.go
 +++ b/cmd/cmount/fs.go
-@@ -473,7 +473,13 @@ func (fsys *FS) Utimens(path string, tmsp []fuse.Timespec) (errc int) {
+@@ -98,7 +98,7 @@ func (fsys *FS) closeHandle(fh uint64) (errc int) {
+ 
+ // lookup a Node given a path
+ func (fsys *FS) lookupNode(path string) (node vfs.Node, errc int) {
+-	node, err := fsys.VFS.Stat(path)
++	node, err := fsys.VFS.Stat(fsys.realPath(path))
+ 	return node, translateError(err)
+ }
+ 
+@@ -117,7 +117,7 @@ func (fsys *FS) lookupDir(path string) (dir *vfs.Dir, errc int) {
+ 
+ // lookup a parent Dir given a path returning the dir and the leaf
+ func (fsys *FS) lookupParentDir(filePath string) (leaf string, dir *vfs.Dir, errc int) {
+-	parentDir, leaf := path.Split(filePath)
++	parentDir, leaf := path.Split(fsys.realPath(filePath))
+ 	dir, errc = fsys.lookupDir(parentDir)
+ 	return leaf, dir, errc
+ }
+@@ -188,7 +188,7 @@ func (fsys *FS) Getattr(path string, stat *fuse.Stat_t, fh uint64) (errc int) {
+ // Opendir opens path as a directory
+ func (fsys *FS) Opendir(path string) (errc int, fh uint64) {
+ 	defer log.Trace(path, "")("errc=%d, fh=0x%X", &errc, &fh)
+-	handle, err := fsys.VFS.OpenFile(path, os.O_RDONLY, 0777)
++	handle, err := fsys.VFS.OpenFile(fsys.realPath(path), os.O_RDONLY, 0777)
+ 	if err != nil {
+ 		return translateError(err), fhUnset
+ 	}
+@@ -240,8 +240,15 @@ func (fsys *FS) Readdir(dirPath string,
+ 	// directory is read in a single readdir operation.
+ 	fill(".", nil, 0)
+ 	fill("..", nil, 0)
++	var shown map[string]string
++	if mapWinNames {
++		shown = shownNames(nodes)
++	}
+ 	for _, node := range nodes {
+ 		name := node.Name()
++		if short, ok := shown[name]; ok {
++			name = short
++		}
+ 		if len(name) > mountlib.MaxLeafSize {
+ 			fs.Errorf(dirPath, "Name too long (%d bytes) for FUSE, skipping: %s", len(name), name)
+ 			continue
+@@ -288,7 +295,7 @@ func (fsys *FS) OpenEx(path string, fi *fuse.FileInfo_t) (errc int) {
+ 
+ 	// translate the fuse flags to os flags
+ 	flags := translateOpenFlags(fi.Flags)
+-	handle, err := fsys.VFS.OpenFile(path, flags, 0777)
++	handle, err := fsys.VFS.OpenFile(fsys.realPath(path), flags, 0777)
+ 	if err != nil {
+ 		return translateError(err)
+ 	}
+@@ -448,7 +455,8 @@ func (fsys *FS) Rmdir(dirPath string) (errc int) {
+ // Rename renames a file.
+ func (fsys *FS) Rename(oldPath string, newPath string) (errc int) {
+ 	defer log.Trace(oldPath, "newPath=%q", newPath)("errc=%d", &errc)
+-	return translateError(fsys.VFS.Rename(oldPath, newPath))
++	oldReal := fsys.realPath(oldPath)
++	return translateError(fsys.VFS.Rename(oldReal, fsys.realNewPath(oldReal, newPath)))
+ }
+ 
+ // Windows sometimes seems to send times that are the epoch which is
+@@ -473,7 +481,13 @@ func (fsys *FS) Utimens(path string, tmsp []fuse.Timespec) (errc int) {
  		return 0
  	}
  	fs.Debugf(path, "Utimens: SetModTime: %v", t)
@@ -17,6 +79,304 @@ index d7b16ed..591276c 100644
  }
  
  // Mknod creates a file node.
+@@ -498,13 +512,13 @@ func (fsys *FS) Link(oldpath string, newpath string) (errc int) {
+ // Symlink creates a symbolic link.
+ func (fsys *FS) Symlink(target string, newpath string) (errc int) {
+ 	defer log.Trace(target, "newpath=%q, target=%q", newpath, target)("errc=%d", &errc)
+-	return translateError(fsys.VFS.Symlink(target, newpath))
++	return translateError(fsys.VFS.Symlink(target, fsys.realPath(newpath)))
+ }
+ 
+ // Readlink reads the target of a symbolic link.
+ func (fsys *FS) Readlink(path string) (errc int, linkPath string) {
+ 	defer log.Trace(path, "")("errc=%v, linkPath=%q", &errc, linkPath)
+-	linkPath, err := fsys.VFS.Readlink(path)
++	linkPath, err := fsys.VFS.Readlink(fsys.realPath(path))
+ 	return translateError(err), linkPath
+ }
+ 
+@@ -597,7 +611,7 @@ func (fsys *FS) Getpath(path string, fh uint64) (errc int, normalisedPath string
+ 	if errc != 0 {
+ 		return errc, ""
+ 	}
+-	normalisedPath = node.Path()
++	normalisedPath = fsys.shownPath(node.Path())
+ 	if !strings.HasPrefix(normalisedPath, "/") {
+ 		normalisedPath = "/" + normalisedPath
+ 	}
+diff --git a/cmd/cmount/winnames.go b/cmd/cmount/winnames.go
+new file mode 100644
+index 0000000..265d4c8
+--- /dev/null
++++ b/cmd/cmount/winnames.go
+@@ -0,0 +1,162 @@
++//go:build cmount && ((linux && cgo) || (darwin && cgo) || (freebsd && cgo) || (openbsd && cgo) || windows)
++
++package cmount
++
++import (
++	"path"
++	"runtime"
++	"strings"
++
++	"github.com/rclone/rclone/vfs"
++)
++
++// Windows strips trailing spaces and dots from path elements before the
++// path reaches the file system, so a remote file called "dir " is listed
++// but can never be opened. Such names are shown without the tail and
++// mapped back to the real name when Windows uses them.
++//
++// If the short name is already taken (or nothing is left of it) then the
++// tail is shown with look-alike characters instead.
++
++// mapWinNames is set if names need translating for the OS
++var mapWinNames = runtime.GOOS == "windows"
++
++const winTail = " ."
++
++var winTailReplacer = strings.NewReplacer(" ", "\u2420", ".", "\uFF0E")
++
++// hasWinTail returns whether Windows can't address name
++func hasWinTail(name string) bool {
++	return name != "" && strings.ContainsRune(winTail, rune(name[len(name)-1]))
++}
++
++// escapeWinTail replaces the trailing spaces and dots with look-alikes
++func escapeWinTail(name string) string {
++	short := strings.TrimRight(name, winTail)
++	return short + winTailReplacer.Replace(name[len(short):])
++}
++
++// shownNames returns how the names in a directory which Windows can't
++// address are shown, indexed by real name. It returns nil if there
++// aren't any, which is nearly always.
++func shownNames(nodes vfs.Nodes) (shown map[string]string) {
++	for _, node := range nodes {
++		if name := node.Name(); hasWinTail(name) {
++			if shown == nil {
++				shown = make(map[string]string)
++			}
++			shown[name] = ""
++		}
++	}
++	if shown == nil {
++		return nil
++	}
++	// Count how many entries want each short name
++	users := make(map[string]int, len(nodes))
++	for _, node := range nodes {
++		users[strings.ToLower(strings.TrimRight(node.Name(), winTail))]++
++	}
++	for name := range shown {
++		short := strings.TrimRight(name, winTail)
++		if short == "" || users[strings.ToLower(short)] > 1 {
++			short = escapeWinTail(name)
++		}
++		shown[name] = short
++	}
++	return shown
++}
++
++// realLeaf finds the real name of the entry in dir which is shown as leaf
++func (fsys *FS) realLeaf(dir *vfs.Dir, leaf string) (name string, node vfs.Node, ok bool) {
++	node, err := dir.Stat(leaf)
++	if err == nil {
++		return node.Name(), node, true
++	}
++	if err != vfs.ENOENT {
++		return leaf, nil, false
++	}
++	nodes, err := dir.ReadDirAll()
++	if err != nil {
++		return leaf, nil, false
++	}
++	shown := shownNames(nodes)
++	if shown == nil {
++		return leaf, nil, false
++	}
++	for _, node := range nodes {
++		short, found := shown[node.Name()]
++		if !found {
++			continue
++		}
++		if short == leaf || (fsys.VFS.Opt.CaseInsensitive && strings.EqualFold(short, leaf)) {
++			return node.Name(), node, true
++		}
++	}
++	return leaf, nil, false
++}
++
++// realPath converts a path from the OS into the path in the VFS
++//
++// Elements which don't exist are left as they are.
++func (fsys *FS) realPath(osPath string) string {
++	if !mapWinNames {
++		return osPath
++	}
++	if _, err := fsys.VFS.Stat(osPath); err != vfs.ENOENT {
++		return osPath
++	}
++	dir, err := fsys.VFS.Root()
++	if err != nil {
++		return osPath
++	}
++	elements := strings.Split(strings.Trim(osPath, "/"), "/")
++	for i, element := range elements {
++		name, node, ok := fsys.realLeaf(dir, element)
++		if !ok {
++			break
++		}
++		elements[i] = name
++		if dir, ok = node.(*vfs.Dir); !ok {
++			break
++		}
++	}
++	return "/" + strings.Join(elements, "/")
++}
++
++// realNewPath converts the destination of a rename from the OS into the
++// path in the VFS. oldPath is the real path of the source.
++//
++// Only an entry other than the source may be replaced under its real
++// name, otherwise the source could not be renamed to drop its tail.
++func (fsys *FS) realNewPath(oldPath, newPath string) string {
++	if !mapWinNames {
++		return newPath
++	}
++	realNew := fsys.realPath(newPath)
++	if strings.Trim(realNew, "/") == strings.Trim(oldPath, "/") {
++		return path.Join(path.Dir(realNew), path.Base(newPath))
++	}
++	return realNew
++}
++
++// shownPath converts a path in the VFS into the path shown to the OS
++func (fsys *FS) shownPath(realPath string) string {
++	if !mapWinNames {
++		return realPath
++	}
++	elements := strings.Split(strings.Trim(realPath, "/"), "/")
++	parent := ""
++	for i, name := range elements {
++		if hasWinTail(name) {
++			if dir, errc := fsys.lookupDir(parent); errc == 0 {
++				if nodes, err := dir.ReadDirAll(); err == nil {
++					if short, ok := shownNames(nodes)[name]; ok {
++						elements[i] = short
++					}
++				}
++			}
++		}
++		parent += "/" + name
++	}
++	return strings.Join(elements, "/")
++}
+diff --git a/cmd/cmount/winnames_test.go b/cmd/cmount/winnames_test.go
+new file mode 100644
+index 0000000..3c4581b
+--- /dev/null
++++ b/cmd/cmount/winnames_test.go
+@@ -0,0 +1,99 @@
++//go:build cmount && windows
++
++package cmount
++
++import (
++	"context"
++	"sort"
++	"strings"
++	"testing"
++	"time"
++
++	_ "github.com/rclone/rclone/backend/memory"
++	"github.com/rclone/rclone/cmd/mountlib"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/object"
++	"github.com/rclone/rclone/vfs"
++	"github.com/rclone/rclone/vfs/vfscommon"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/winfsp/cgofuse/fuse"
++)
++
++func TestWinNames(t *testing.T) {
++	ctx := context.Background()
++	f, err := fs.NewFs(ctx, ":memory:winnames")
++	require.NoError(t, err)
++	for _, name := range []string{
++		"day16 (last) /clip.mp4",
++		"day16 (last) /sub.../a.txt",
++		"both/file",
++		"both /file",
++		"normal/note.txt ",
++	} {
++		info := object.NewStaticObjectInfo(name, time.Now(), int64(len(name)), true, nil, nil)
++		_, err := f.Put(ctx, strings.NewReader(name), info)
++		require.NoError(t, err)
++	}
++	opt := vfscommon.Opt
++	opt.CaseInsensitive = true
++	VFS := vfs.New(ctx, f, &opt)
++	defer VFS.Shutdown()
++	fsys := NewFS(VFS, &mountlib.Options{})
++
++	list := func(dir string) (names []string) {
++		errc := fsys.Readdir(dir, func(name string, _ *fuse.Stat_t, _ int64) bool {
++			if name != "." && name != ".." {
++				names = append(names, name)
++			}
++			return true
++		}, 0, fhUnset)
++		require.Equal(t, 0, errc, dir)
++		sort.Strings(names)
++		return names
++	}
++	stat := func(path string) int {
++		var st fuse.Stat_t
++		return fsys.Getattr(path, &st, fhUnset)
++	}
++	read := func(path string) string {
++		errc, fh := fsys.Open(path, fuse.O_RDONLY)
++		require.Equal(t, 0, errc, path)
++		buf := make([]byte, 100)
++		n := fsys.Read(path, buf, 0, fh)
++		require.GreaterOrEqual(t, n, 0, path)
++		assert.Equal(t, 0, fsys.Release(path, fh))
++		return string(buf[:n])
++	}
++
++	// Everything listed can be opened, and leads to the right file
++	assert.Equal(t, []string{"both", "both\u2420", "day16 (last)", "normal"}, list("/"))
++	assert.Equal(t, []string{"clip.mp4", "sub"}, list("/day16 (last)"))
++	assert.Equal(t, "day16 (last) /clip.mp4", read("/day16 (last)/clip.mp4"))
++	assert.Equal(t, "day16 (last) /clip.mp4", read("/DAY16 (last)/CLIP.mp4"))
++	assert.Equal(t, "day16 (last) /sub.../a.txt", read("/day16 (last)/sub/a.txt"))
++	assert.Equal(t, "both/file", read("/both/file"))
++	assert.Equal(t, "both /file", read("/both\u2420/file"))
++	assert.Equal(t, "normal/note.txt ", read("/normal/note.txt"))
++	assert.Equal(t, -fuse.ENOENT, stat("/day17"))
++	assert.Equal(t, -fuse.ENOENT, stat("/day16 (last)/missing"))
++
++	// WinFsp must be told the name it can use
++	errc, p := fsys.Getpath("/day16 (LAST)/sub", fhUnset)
++	assert.Equal(t, 0, errc)
++	assert.Equal(t, "/day16 (last)/sub", p)
++
++	// New entries go into the existing directory, not a second one
++	assert.Equal(t, 0, fsys.Mkdir("/day16 (last)/new", 0777))
++	assert.Equal(t, []string{"clip.mp4", "new", "sub"}, list("/day16 (last)"))
++	assert.Equal(t, 0, stat("/day16 (last) /new"))
++
++	// Rename and delete use the real names
++	assert.Equal(t, 0, fsys.Rename("/normal/note.txt", "/normal/other.txt"))
++	assert.Equal(t, []string{"other.txt"}, list("/normal"))
++	assert.Equal(t, 0, fsys.Rename("/day16 (last)/clip.mp4", "/normal/clip.mp4"))
++	assert.Equal(t, 0, fsys.Unlink("/day16 (last)/sub/a.txt"))
++	assert.Equal(t, 0, fsys.Rmdir("/day16 (last)/sub"))
++	assert.Equal(t, []string{"new"}, list("/day16 (last)"))
++	assert.Equal(t, []string{"both", "both\u2420", "day16 (last)", "normal"}, list("/"))
++}
 diff --git a/fs/chunkedreader/parallel.go b/fs/chunkedreader/parallel.go
 index a76d891..be09005 100644
 --- a/fs/chunkedreader/parallel.go

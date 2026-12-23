@@ -1,0 +1,67 @@
+name: Сообщить об ошибке (Bug Report)
+description: Диск не подключается, файлы не открываются или копирование работает неправильно
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Перед созданием тикета проверьте **[руководство](https://github.com/newfpv/skymount/blob/main/docs/guide.md)** и **[открытые Issues](https://github.com/newfpv/skymount/issues)**.
+        Никогда не прикладывайте `rclone.conf`, `drives.json`, резервную копию SkyMount, пароли и Client Secret!
+  - type: input
+    id: version
+    attributes:
+      label: Версия SkyMount
+      description: Указана в левом верхнем углу окна.
+      placeholder: "0.2.16"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows
+      placeholder: "Windows 11 25H2"
+    validations:
+      required: true
+  - type: dropdown
+    id: storage
+    attributes:
+      label: Хранилище
+      options:
+        - Google Drive
+        - OneDrive
+        - Dropbox
+        - Яндекс Диск
+        - Облако Mail.ru
+        - MEGA
+        - pCloud
+        - Box
+        - S3
+        - SharePoint
+        - Компьютер Windows
+        - SMB / Samba
+        - WebDAV / Nextcloud
+        - SFTP
+        - FTP
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание проблемы и шаги воспроизведения
+      description: Что происходит, как это повторить и что ожидалось. Для проблем со скоростью укажите профиль потоков и режим записи.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Журнал диска (без личных данных!)
+      description: Файлы лежат в папке `%APPDATA%\app.skymount.desktop\logs`. Уберите из текста имена файлов и аккаунты.
+      render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Проверка перед отправкой
+      options:
+        - label: В тексте и журнале нет паролей, ключей и личных данных
+          required: true

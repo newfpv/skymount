@@ -1,0 +1,16 @@
+name: Предложение / идея (Feature Request)
+description: Новая функция, хранилище или улучшение SkyMount
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Что хочется добавить или улучшить?
+      description: Коротко опишите задачу и когда она возникает.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Как это должно работать?

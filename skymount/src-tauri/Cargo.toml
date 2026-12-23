@@ -1,6 +1,6 @@
 [package]
 name = "skymount"
-version = "0.2.15"
+version = "0.2.16"
 license = "MIT"
 repository = "https://github.com/newfpv/skymount"
 description = "SkyMount: облачные хранилища как диски Windows"

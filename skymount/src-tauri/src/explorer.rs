@@ -210,7 +210,9 @@ fn in_destination(dst: &str, name: &str, letter: &str) -> bool {
     if dst.to_uppercase().ends_with(&format!("({})", letter.to_uppercase())) {
         return true;
     }
-    let dst = dst.to_lowercase();
+    // Windows не показывает пробелы и точки в конце имени, а в облаке они есть.
+    let clean = |s: &str| s.trim_end_matches([' ', '.']).to_lowercase();
+    let dst = clean(dst);
     let segs: Vec<&str> = name.split('/').collect();
-    segs[..segs.len().saturating_sub(1)].iter().any(|s| s.to_lowercase() == dst)
+    segs[..segs.len().saturating_sub(1)].iter().any(|s| clean(s) == dst)
 }
